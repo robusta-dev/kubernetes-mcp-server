@@ -149,7 +149,7 @@ func AuthorizationMiddleware(cfgState *config.StaticConfigState, oauthState *oau
 						klog.Warningf("JWT accepted without signature verification - set authorization_url for secure validation")
 					})
 				} else {
-					err = claims.ValidateWithProvider(r.Context(), staticConfig.OAuthAudience, snapshot.OIDCProvider)
+					err = claims.ValidateWithProvider(r.Context(), staticConfig.OAuthAudience, snapshot.OIDCProvider, staticConfig.IssuerURL)
 				}
 			}
 			if err != nil {
@@ -208,14 +208,25 @@ func (c *JWTClaims) ValidateOffline(audience string) error {
 }
 
 // ValidateWithProvider validates the JWT claims against the OIDC provider.
-func (c *JWTClaims) ValidateWithProvider(ctx context.Context, audience string, provider *oidc.Provider) error {
+// When issuerURL is non-empty, the OIDC library's automatic issuer check is
+// skipped and the token's iss claim is validated manually against issuerURL.
+// This supports scenarios where the token issuer differs from the OIDC provider
+// URL (e.g., Azure AD v1.0 tokens).
+func (c *JWTClaims) ValidateWithProvider(ctx context.Context, audience string, provider *oidc.Provider, issuerURL string) error {
 	if provider != nil {
-		verifier := provider.Verifier(&oidc.Config{
+		cfg := &oidc.Config{
 			ClientID: audience,
-		})
+		}
+		if issuerURL != "" {
+			cfg.SkipIssuerCheck = true
+		}
+		verifier := provider.Verifier(cfg)
 		_, err := verifier.Verify(ctx, c.Token)
 		if err != nil {
 			return fmt.Errorf("OIDC token validation error: %w", err)
+		}
+		if issuerURL != "" && c.Issuer != issuerURL {
+			return fmt.Errorf("OIDC token issuer mismatch: token has %q, expected %q", c.Issuer, issuerURL)
 		}
 	}
 	return nil

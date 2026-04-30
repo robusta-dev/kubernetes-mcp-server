@@ -901,6 +901,88 @@ func (s *AuthorizationSuite) TestAuthorizationJWTRejectedWithOpaqueOnlyConfig() 
 	s.Require().NoError(s.WaitForShutdown())
 }
 
+func (s *AuthorizationSuite) TestAuthorizationOidcTokenWithIssuerUrl() {
+	// When the token's issuer differs from the OIDC provider URL (e.g., Azure AD
+	// v1.0 tokens), setting issuer_url to match the token's iss claim should
+	// allow the token to pass validation.
+	s.MockServer.ResetHandlers()
+
+	oidcTestServer := NewOidcTestServer(s.T())
+	s.T().Cleanup(oidcTestServer.Close)
+	customIssuer := "https://sts.windows.net/fake-tenant-id/"
+	rawClaims := `{
+		"iss": "` + customIssuer + `",
+		"exp": ` + strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10) + `,
+		"aud": "mcp-server"
+	}`
+	validOidcToken := oidctest.SignIDToken(oidcTestServer.PrivateKey, "test-oidc-key-id", oidc.RS256, rawClaims)
+
+	s.OidcProvider = oidcTestServer.Provider
+	s.StaticConfig.OAuthAudience = "mcp-server"
+	s.StaticConfig.IssuerURL = customIssuer
+	s.StartServer()
+	s.StartClient(map[string]string{
+		"Authorization": "Bearer " + validOidcToken,
+	})
+
+	s.Run("Initialize returns OK for token with issuer_url override", func() {
+		s.Require().NotNil(s.mcpClient.Session, "Expected session for successful authentication")
+		s.Require().NotNil(s.mcpClient.Session.InitializeResult(), "Expected initial request to not be nil")
+	})
+	s.mcpClient.Close()
+	s.mcpClient = nil
+	s.StopServer()
+	s.Require().NoError(s.WaitForShutdown())
+}
+
+func (s *AuthorizationSuite) TestAuthorizationOidcTokenWithIssuerUrlMismatch() {
+	// When issuer_url is set but the token's iss claim doesn't match it,
+	// the token should be rejected even though the signature is valid.
+	s.MockServer.ResetHandlers()
+
+	oidcTestServer := NewOidcTestServer(s.T())
+	s.T().Cleanup(oidcTestServer.Close)
+	tokenIssuer := "https://sts.windows.net/fake-tenant-id/"
+	rawClaims := `{
+		"iss": "` + tokenIssuer + `",
+		"exp": ` + strconv.FormatInt(time.Now().Add(time.Hour).Unix(), 10) + `,
+		"aud": "mcp-server"
+	}`
+	validOidcToken := oidctest.SignIDToken(oidcTestServer.PrivateKey, "test-oidc-key-id", oidc.RS256, rawClaims)
+
+	s.OidcProvider = oidcTestServer.Provider
+	s.StaticConfig.OAuthAudience = "mcp-server"
+	s.StaticConfig.IssuerURL = "https://wrong-issuer.example.com/"
+	s.logBuffer.Reset()
+	s.StartServer()
+	s.StartClient(map[string]string{
+		"Authorization": "Bearer " + validOidcToken,
+	})
+
+	s.Run("Initialize returns error for token with mismatched issuer_url", func() {
+		s.Nil(s.mcpClient.Session, "Expected nil session for failed authentication")
+	})
+
+	s.Run("Protected resource with mismatched issuer_url", func() {
+		resp := s.HttpGet("Bearer " + validOidcToken)
+		s.T().Cleanup(func() { _ = resp.Body.Close() })
+
+		s.Run("returns 401 - Unauthorized status", func() {
+			s.Equal(401, resp.StatusCode, "Expected HTTP 401 for mismatched issuer_url")
+		})
+		s.Run("logs issuer mismatch error", func() {
+			s.Contains(s.logBuffer.String(), "OIDC token issuer mismatch", "Expected log entry for issuer mismatch")
+		})
+	})
+
+	if s.mcpClient != nil {
+		s.mcpClient.Close()
+		s.mcpClient = nil
+	}
+	s.StopServer()
+	s.Require().NoError(s.WaitForShutdown())
+}
+
 func TestAuthorization(t *testing.T) {
 	suite.Run(t, new(AuthorizationSuite))
 }
