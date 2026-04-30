@@ -66,6 +66,13 @@ type StaticConfig struct {
 	// AuthorizationURL is the URL of the OIDC authorization server.
 	// It is used for token validation and for STS token exchange.
 	AuthorizationURL string `toml:"authorization_url,omitempty"`
+	// IssuerURL overrides the expected token issuer (iss claim) for OIDC validation.
+	// Use this when the token issuer differs from the authorization_url (e.g., Azure AD
+	// v1.0 tokens use "https://sts.windows.net/{tenant}/" while the OIDC provider is
+	// "https://login.microsoftonline.com/{tenant}/v2.0").
+	// When set, the OIDC library's automatic issuer check is skipped and the iss claim
+	// is validated manually against this value.
+	IssuerURL string `toml:"issuer_url,omitempty"`
 	// SkipJWTVerification allows the server to accept JWTs without cryptographic
 	// signature verification when require_oauth is enabled but no authorization_url
 	// is configured (offline-only validation). Only use behind a trusted reverse proxy
@@ -478,6 +485,7 @@ func (c *StaticConfig) Validate() error {
 	c.StsAuthStyle = strings.TrimSpace(c.StsAuthStyle)
 	c.StsClientCertFile = strings.TrimSpace(c.StsClientCertFile)
 	c.StsClientKeyFile = strings.TrimSpace(c.StsClientKeyFile)
+	c.IssuerURL = strings.TrimSpace(c.IssuerURL)
 	if output.FromString(c.ListOutput) == nil {
 		return fmt.Errorf("invalid output name: %s, valid names are: %s", c.ListOutput, strings.Join(output.Names, ", "))
 	}
@@ -489,8 +497,8 @@ func (c *StaticConfig) Validate() error {
 			return fmt.Errorf("invalid cluster-provider: %s, valid values are: %s", c.ClusterProviderStrategy, strings.Join(c.providerStrategies, ", "))
 		}
 	}
-	if !c.RequireOAuth && (c.OAuthAudience != "" || c.AuthorizationURL != "" || c.ServerURL != "" || c.CertificateAuthority != "") {
-		return fmt.Errorf("oauth-audience, authorization-url, server-url and certificate-authority are only valid if require-oauth is enabled. Missing --port may implicitly set require-oauth to false")
+	if !c.RequireOAuth && (c.OAuthAudience != "" || c.AuthorizationURL != "" || c.IssuerURL != "" || c.ServerURL != "" || c.CertificateAuthority != "") {
+		return fmt.Errorf("oauth-audience, authorization-url, issuer-url, server-url and certificate-authority are only valid if require-oauth is enabled. Missing --port may implicitly set require-oauth to false")
 	}
 	if c.AuthorizationURL != "" {
 		u, err := url.Parse(c.AuthorizationURL)
@@ -502,6 +510,21 @@ func (c *StaticConfig) Validate() error {
 		}
 		if u.Scheme == "http" {
 			klog.Warningf("authorization-url is using http://, this is not recommended production use")
+		}
+	}
+	if c.IssuerURL != "" {
+		if c.AuthorizationURL == "" {
+			return fmt.Errorf("issuer_url requires authorization_url to be set (OIDC provider is needed for signature verification)")
+		}
+		u, err := url.Parse(c.IssuerURL)
+		if err != nil {
+			return err
+		}
+		if u.Scheme != "https" && u.Scheme != "http" {
+			return fmt.Errorf("issuer_url must be a valid URL")
+		}
+		if u.Scheme == "http" {
+			klog.Warningf("issuer_url is using http://, this is not recommended for production use")
 		}
 	}
 	if err := c.validateSkipJWTVerification(); err != nil {
@@ -622,6 +645,7 @@ func (c *StaticConfig) ValidateRequireTLS() error {
 	}
 	return ValidateURLsRequireTLS(map[string]string{
 		"authorization_url": c.AuthorizationURL,
+		"issuer_url":        c.IssuerURL,
 		"server_url":        c.ServerURL,
 		"sse_base_url":      c.SSEBaseURL,
 	})
