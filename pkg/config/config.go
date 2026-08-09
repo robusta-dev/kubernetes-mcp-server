@@ -66,12 +66,25 @@ type StaticConfig struct {
 	// AuthorizationURL is the URL of the OIDC authorization server.
 	// It is used for token validation and for STS token exchange.
 	AuthorizationURL string `toml:"authorization_url,omitempty"`
+	// IssuerURL overrides the expected token issuer (iss claim) for OIDC validation.
+	// Use this when the token issuer differs from the authorization_url (e.g., Azure AD
+	// v1.0 tokens use "https://sts.windows.net/{tenant}/" while the OIDC provider is
+	// "https://login.microsoftonline.com/{tenant}/v2.0").
+	// When set, the OIDC library's automatic issuer check is skipped and the iss claim
+	// is validated manually against this value.
+	IssuerURL string `toml:"issuer_url,omitempty"`
 	// SkipJWTVerification allows the server to accept JWTs without cryptographic
 	// signature verification when require_oauth is enabled but no authorization_url
 	// is configured (offline-only validation). Only use behind a trusted reverse proxy
 	// that performs token verification. When false (default), the server refuses to
 	// start if require_oauth is true and authorization_url is empty.
 	SkipJWTVerification bool `toml:"skip_jwt_verification,omitempty"`
+	// AcceptOpaqueTokens allows the server to accept non-JWT bearer tokens
+	// (e.g., OpenShift OAuth tokens like "sha256~...") when require_oauth is enabled.
+	// Opaque tokens are not validated by the MCP server — they are passed through
+	// to the Kubernetes API server which validates them directly.
+	// This enables passthrough of OpenShift OAuth tokens for per-user RBAC.
+	AcceptOpaqueTokens bool `toml:"accept_opaque_tokens,omitempty"`
 	// DisableDynamicClientRegistration indicates whether dynamic client registration is disabled.
 	// If true, the .well-known endpoints will not expose the registration endpoint.
 	DisableDynamicClientRegistration bool `toml:"disable_dynamic_client_registration,omitempty"`
@@ -478,6 +491,7 @@ func (c *StaticConfig) Validate() error {
 	c.StsAuthStyle = strings.TrimSpace(c.StsAuthStyle)
 	c.StsClientCertFile = strings.TrimSpace(c.StsClientCertFile)
 	c.StsClientKeyFile = strings.TrimSpace(c.StsClientKeyFile)
+	c.IssuerURL = strings.TrimSpace(c.IssuerURL)
 	if output.FromString(c.ListOutput) == nil {
 		return fmt.Errorf("invalid output name: %s, valid names are: %s", c.ListOutput, strings.Join(output.Names, ", "))
 	}
@@ -489,8 +503,8 @@ func (c *StaticConfig) Validate() error {
 			return fmt.Errorf("invalid cluster-provider: %s, valid values are: %s", c.ClusterProviderStrategy, strings.Join(c.providerStrategies, ", "))
 		}
 	}
-	if !c.RequireOAuth && (c.OAuthAudience != "" || c.AuthorizationURL != "" || c.ServerURL != "" || c.CertificateAuthority != "") {
-		return fmt.Errorf("oauth-audience, authorization-url, server-url and certificate-authority are only valid if require-oauth is enabled. Missing --port may implicitly set require-oauth to false")
+	if !c.RequireOAuth && (c.OAuthAudience != "" || c.AuthorizationURL != "" || c.IssuerURL != "" || c.ServerURL != "" || c.CertificateAuthority != "") {
+		return fmt.Errorf("oauth-audience, authorization-url, issuer-url, server-url and certificate-authority are only valid if require-oauth is enabled. Missing --port may implicitly set require-oauth to false")
 	}
 	if c.AuthorizationURL != "" {
 		u, err := url.Parse(c.AuthorizationURL)
@@ -502,6 +516,21 @@ func (c *StaticConfig) Validate() error {
 		}
 		if u.Scheme == "http" {
 			klog.Warningf("authorization-url is using http://, this is not recommended production use")
+		}
+	}
+	if c.IssuerURL != "" {
+		if c.AuthorizationURL == "" {
+			return fmt.Errorf("issuer_url requires authorization_url to be set (OIDC provider is needed for signature verification)")
+		}
+		u, err := url.Parse(c.IssuerURL)
+		if err != nil {
+			return err
+		}
+		if u.Scheme != "https" && u.Scheme != "http" {
+			return fmt.Errorf("issuer_url must be a valid URL")
+		}
+		if u.Scheme == "http" {
+			klog.Warningf("issuer_url is using http://, this is not recommended for production use")
 		}
 	}
 	if err := c.validateSkipJWTVerification(); err != nil {
@@ -570,6 +599,11 @@ func (c *StaticConfig) validateSkipJWTVerification() error {
 	if !c.RequireOAuth || c.AuthorizationURL != "" {
 		return nil
 	}
+	if c.AcceptOpaqueTokens {
+		klog.Warningf("accept_opaque_tokens is enabled: non-JWT bearer tokens (e.g., OpenShift OAuth) will be accepted " +
+			"without server-side validation and passed through to the Kubernetes API for validation.")
+		return nil
+	}
 	if c.SkipJWTVerification {
 		klog.Warningf("skip_jwt_verification is enabled: JWTs will be accepted without cryptographic signature verification. " +
 			"Only use this behind a trusted reverse proxy that performs token verification.")
@@ -578,7 +612,8 @@ func (c *StaticConfig) validateSkipJWTVerification() error {
 	return fmt.Errorf("require_oauth is enabled but authorization_url is not configured: " +
 		"JWTs cannot be cryptographically verified without an OIDC provider. " +
 		"Set authorization_url to an OIDC issuer, or set skip_jwt_verification=true " +
-		"if the server is behind a trusted reverse proxy that verifies tokens")
+		"if the server is behind a trusted reverse proxy that verifies tokens, " +
+		"or set accept_opaque_tokens=true to accept non-JWT tokens (e.g., OpenShift OAuth)")
 }
 
 // validateTokenExchange validates token-exchange-related fields:
@@ -622,6 +657,7 @@ func (c *StaticConfig) ValidateRequireTLS() error {
 	}
 	return ValidateURLsRequireTLS(map[string]string{
 		"authorization_url": c.AuthorizationURL,
+		"issuer_url":        c.IssuerURL,
 		"server_url":        c.ServerURL,
 		"sse_base_url":      c.SSEBaseURL,
 	})

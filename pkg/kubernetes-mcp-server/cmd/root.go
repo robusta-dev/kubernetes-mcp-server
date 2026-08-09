@@ -78,7 +78,9 @@ const (
 	flagRequireOAuth         = "require-oauth"
 	flagOAuthAudience        = "oauth-audience"
 	flagAuthorizationURL     = "authorization-url"
+	flagIssuerURL            = "issuer-url"
 	flagSkipJWTVerification  = "skip-jwt-verification"
+	flagAcceptOpaqueTokens   = "accept-opaque-tokens"
 	flagServerUrl            = "server-url"
 	flagCertificateAuthority = "certificate-authority"
 	flagDisableMultiCluster  = "disable-multi-cluster"
@@ -102,7 +104,9 @@ type MCPServerOptions struct {
 	RequireOAuth         bool
 	OAuthAudience        string
 	AuthorizationURL     string
+	IssuerURL            string
 	SkipJWTVerification  bool
+	AcceptOpaqueTokens   bool
 	CertificateAuthority string
 	ServerURL            string
 	DisableMultiCluster  bool
@@ -165,8 +169,12 @@ func NewMCPServer(streams genericiooptions.IOStreams) *cobra.Command {
 	_ = cmd.Flags().MarkHidden(flagOAuthAudience)
 	cmd.Flags().StringVar(&o.AuthorizationURL, flagAuthorizationURL, o.AuthorizationURL, "OAuth authorization server URL for protected resource endpoint. If not provided, the Kubernetes API server host will be used. Only valid if require-oauth is enabled.")
 	_ = cmd.Flags().MarkHidden(flagAuthorizationURL)
+	cmd.Flags().StringVar(&o.IssuerURL, flagIssuerURL, o.IssuerURL, "Override the expected token issuer (iss claim) for OIDC validation. Use when the token issuer differs from authorization-url (e.g., Azure AD v1.0 tokens). Requires authorization-url to be set.")
+	_ = cmd.Flags().MarkHidden(flagIssuerURL)
 	cmd.Flags().BoolVar(&o.SkipJWTVerification, flagSkipJWTVerification, o.SkipJWTVerification, "Skip JWT cryptographic signature verification when require-oauth is enabled but no authorization-url is configured. Only use behind a trusted reverse proxy that verifies tokens.")
 	_ = cmd.Flags().MarkHidden(flagSkipJWTVerification)
+	cmd.Flags().BoolVar(&o.AcceptOpaqueTokens, flagAcceptOpaqueTokens, o.AcceptOpaqueTokens, "Accept non-JWT bearer tokens (e.g., OpenShift OAuth tokens) and pass them through to the Kubernetes API for validation. Use with cluster_auth_mode=passthrough for per-user RBAC with OpenShift OAuth.")
+	_ = cmd.Flags().MarkHidden(flagAcceptOpaqueTokens)
 	cmd.Flags().StringVar(&o.ServerURL, flagServerUrl, o.ServerURL, "Server URL of this application. Optional. If set, this url will be served in protected resource metadata endpoint and tokens will be validated with this audience. If not set, expected audience is kubernetes-mcp-server. Only valid if require-oauth is enabled.")
 	_ = cmd.Flags().MarkHidden(flagServerUrl)
 	cmd.Flags().StringVar(&o.CertificateAuthority, flagCertificateAuthority, o.CertificateAuthority, "Certificate authority path to verify certificates. Optional. Only valid if require-oauth is enabled.")
@@ -238,8 +246,14 @@ func (m *MCPServerOptions) loadFlags(cmd *cobra.Command) {
 	if cmd.Flag(flagAuthorizationURL).Changed {
 		m.StaticConfig.AuthorizationURL = m.AuthorizationURL
 	}
+	if cmd.Flag(flagIssuerURL).Changed {
+		m.StaticConfig.IssuerURL = m.IssuerURL
+	}
 	if cmd.Flag(flagSkipJWTVerification).Changed {
 		m.StaticConfig.SkipJWTVerification = m.SkipJWTVerification
+	}
+	if cmd.Flag(flagAcceptOpaqueTokens).Changed {
+		m.StaticConfig.AcceptOpaqueTokens = m.AcceptOpaqueTokens
 	}
 	if cmd.Flag(flagServerUrl).Changed {
 		m.StaticConfig.ServerURL = m.ServerURL

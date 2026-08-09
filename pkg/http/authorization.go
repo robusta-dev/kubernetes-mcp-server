@@ -96,6 +96,22 @@ func AuthorizationMiddleware(cfgState *config.StaticConfigState, oauthState *oau
 
 			token := strings.TrimPrefix(authHeader, "Bearer ")
 
+			// Opaque token support (e.g., OpenShift OAuth tokens: "sha256~...")
+			// When accept_opaque_tokens is enabled and the token is not a JWT,
+			// pass it through without validation — the downstream Kubernetes API
+			// server will validate it directly.
+			if !isJWT(token) {
+				if staticConfig.AcceptOpaqueTokens {
+					klog.V(2).Infof("Accepting opaque (non-JWT) bearer token for passthrough: %s %s from %s", r.Method, r.URL.Path, r.RemoteAddr)
+					ctx := context.WithValue(r.Context(), internalk8s.OAuthAuthorizationHeader, authHeader)
+					next.ServeHTTP(w, r.WithContext(ctx))
+					return
+				}
+				klog.V(1).Infof("Authentication failed - opaque token rejected (accept_opaque_tokens not enabled): %s %s from %s", r.Method, r.URL.Path, r.RemoteAddr)
+				write401(w, wwwAuthenticateHeader, "invalid_token", "Unauthorized: Token format not supported")
+				return
+			}
+
 			claims, err := ParseJWTClaims(token)
 			if err == nil && claims == nil {
 				// Impossible case, but just in case
@@ -117,6 +133,14 @@ func AuthorizationMiddleware(cfgState *config.StaticConfigState, oauthState *oau
 					}
 					// No provider configured - require explicit opt-in via skip_jwt_verification
 					if !staticConfig.SkipJWTVerification {
+						// When accept_opaque_tokens is enabled, the server may legitimately
+						// start without an OIDC provider. JWTs arriving in this config are
+						// a client error (wrong token type), not a server misconfiguration.
+						if staticConfig.AcceptOpaqueTokens {
+							klog.V(1).Infof("Authentication rejected - JWT received but only opaque tokens are supported in this configuration: %s %s from %s", r.Method, r.URL.Path, r.RemoteAddr)
+							write401(w, wwwAuthenticateHeader, "invalid_token", "Unauthorized: Invalid token")
+							return
+						}
 						klog.V(1).Infof("Authentication rejected - JWT verification not configured: %s %s from %s", r.Method, r.URL.Path, r.RemoteAddr)
 						http.Error(w, "JWT verification not configured - set authorization_url or skip_jwt_verification", http.StatusInternalServerError)
 						return
@@ -125,7 +149,7 @@ func AuthorizationMiddleware(cfgState *config.StaticConfigState, oauthState *oau
 						klog.Warningf("JWT accepted without signature verification - set authorization_url for secure validation")
 					})
 				} else {
-					err = claims.ValidateWithProvider(r.Context(), staticConfig.OAuthAudience, snapshot.OIDCProvider)
+					err = claims.ValidateWithProvider(r.Context(), staticConfig.OAuthAudience, snapshot.OIDCProvider, staticConfig.IssuerURL)
 				}
 			}
 			if err != nil {
@@ -184,17 +208,33 @@ func (c *JWTClaims) ValidateOffline(audience string) error {
 }
 
 // ValidateWithProvider validates the JWT claims against the OIDC provider.
-func (c *JWTClaims) ValidateWithProvider(ctx context.Context, audience string, provider *oidc.Provider) error {
+// When issuerURL is non-empty, the OIDC library's automatic issuer check is
+// skipped and the token's iss claim is validated manually against issuerURL.
+// This supports scenarios where the token issuer differs from the OIDC provider
+// URL (e.g., Azure AD v1.0 tokens).
+func (c *JWTClaims) ValidateWithProvider(ctx context.Context, audience string, provider *oidc.Provider, issuerURL string) error {
 	if provider != nil {
-		verifier := provider.Verifier(&oidc.Config{
+		cfg := &oidc.Config{
 			ClientID: audience,
-		})
+		}
+		if issuerURL != "" {
+			cfg.SkipIssuerCheck = true
+		}
+		verifier := provider.Verifier(cfg)
 		_, err := verifier.Verify(ctx, c.Token)
 		if err != nil {
 			return fmt.Errorf("OIDC token validation error: %w", err)
 		}
+		if issuerURL != "" && c.Issuer != issuerURL {
+			return fmt.Errorf("OIDC token issuer mismatch: token has %q, expected %q", c.Issuer, issuerURL)
+		}
 	}
 	return nil
+}
+
+// isJWT checks if a token looks like a JWT (three dot-separated base64 parts).
+func isJWT(token string) bool {
+	return strings.Count(token, ".") == 2
 }
 
 func ParseJWTClaims(token string) (*JWTClaims, error) {
